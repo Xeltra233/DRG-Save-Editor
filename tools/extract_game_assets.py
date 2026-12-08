@@ -17,6 +17,8 @@ def catalog_entries(listing: str) -> list[str]:
                         and path.name == "Game.locres")
         metadata = path.suffix in (".uasset", ".uexp") and (
             path.name.startswith(("OSB_", "OC_", "VAN_", "SKN_"))
+            or (path.parts[2:3] == ("WeaponsNTools",)
+                and path.name.startswith(("ID_", "IDAT_", "WPN_")))
             or ("VictoryPoses/Released/" in entry and path.name.startswith("VP_"))
             or re.fullmatch(r"Season_\d{2}", path.stem) is not None
         )
