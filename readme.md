@@ -192,69 +192,9 @@ Some notes:
 - Milestone support
 - Bells & Whistles
 
-## Reproducing the official schematic catalog
+## Updating game data
 
-The source is your installed game's cooked UE4.27 `.uasset`/`.uexp` metadata
-and English `Game.locres`, not a web service or a personal save. The catalog
-contains schematic GUIDs, official English names, costs and source resource
-keys. Translated display strings belong to the separate localization PR.
+To extract game assets, generate an updated catalog or check reproducibility,
+follow the [catalog tools workflow](tools/README.md).
+The same guide covers [updating display translations](tools/README.md#updating-display-translations).
 
-Use the same game build to reproduce the bundled catalog. On Linux, select
-the game directory in your Steam/Proton library; on Windows, select the Steam
-installation. No Windows API is used by the importer. Do not copy game assets
-into this repository or release packages.
-
-Install [repak](https://github.com/trumank/repak) (v0.2.3 was used), Python 3.12+
-and the editor requirements. `repak unpack -i` accepts paths/prefixes, not
-shell globs. Extract to a new directory outside the game installation. This
-Linux shell example keeps the source pak read-only:
-
-```sh
-PAK="/path/to/Deep Rock Galactic/FSD/Content/Paks/FSD-WindowsNoEditor.pak"
-OUT="$(mktemp -d)"
-python tools/extract_game_assets.py --repak repak --pak "$PAK" --output "$OUT/assets"
-python tools/import_game_data.py --input "$OUT/assets" --previous game_data.json --check game_data.json
-```
-
-The extraction helper selects OSB_, OC_, VAN_, SKN_, VP_ and Season_NN asset
-pairs plus `Game.locres`, preserving the case-sensitive `FSD/Content` tree.
-It uses Python/subprocess argument lists, so the same command works on Windows
-with `repak.exe` and Windows paths. For multiple pak files, pass `--pak` in
-base-to-patch order. Later pak files take precedence. Existing output directories
-are refused; the helper never writes into the installation.
-
-To inspect an update, replace `--check game_data.json` with
-`--output /path/to/game_data.next.json`. The destination must be a new file.
-The previous catalog supplies weapon-bank associations and a no-lost-GUID
-check; it does not supply names or forging costs. The importer records the
-English resource SHA-256, preserves explicit name keys, and fails if an old
-schematic disappears. `--input` can be repeated for separately extracted trees
-in base-to-patch order. `--check` compares JSON values without changing files.
-
-Runtime loads the result through explicit Pydantic fields, rejecting unknown
-fields, malformed GUIDs and invalid costs before editing a save.
-
-## Updating display translations
-
-The language-independent catalog remains in `game_data.json`. The runtime loads
-English, Simplified Chinese and Traditional Chinese from `base_locales.json`,
-then adds 14 languages and additional official rank names from `game_locales.json`.
-Both bundles are packaged by PyInstaller and Nix alongside `editor.ui` and the catalog.
-`localization.json` contains supported locales, official UI resource keys and
-the three base editor translations; `editor_locales.json` supplies the other 14.
-These are importer inputs, not duplicate runtime catalogs.
-
-After the extraction above, regenerate only display text with:
-
-```sh
-python -m tools.import_localization --input "$OUT/assets" --languages en zh-CN zh-TW --output base_locales.next.json
-python -m tools.import_localization --input "$OUT/assets" --editor-locales editor_locales.json --base-locales base_locales.json --output game_locales.next.json
-```
-
-Review each generated file before replacing its bundle. The second command emits
-only differences from the selected base, while recording resource hashes and
-coverage for all 17 languages. For missing official translations, the runtime
-falls back to the official English name. Neither command rewrites IDs or forging costs.
-
-Season 7 tests substitute its official GUID into the repository's older saves;
-they do not prove an edited save has been loaded successfully by the game.
