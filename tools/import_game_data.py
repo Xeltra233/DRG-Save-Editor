@@ -1,13 +1,12 @@
 """Rebuild schematic metadata from extracted DRG UE4.27 game assets.
 
 Inputs contain FSD/Content, including English Game.locres and paired
-.uasset/.uexp files. See readme.md for read-only extraction on Linux/Windows.
+.uasset/.uexp files. See tools/README.md for extraction and catalog generation.
 Only Schematic exports are forgeable core IDs; underlying cosmetic IDs are not.
 """
 import argparse
 import re
 from collections import defaultdict
-from functools import lru_cache
 import hashlib
 import io
 import json
@@ -128,6 +127,13 @@ class Asset:
         kind, metadata, data = properties[name]
         if kind == "ObjectProperty":
             return self.reference(struct.unpack("<i", data)[0])
+        if kind == "SoftObjectProperty":
+            stream = io.BytesIO(data)
+            name, number = integer(stream), integer(stream)
+            subpath = fstring(stream)
+            if number or subpath:
+                raise ValueError(f"Unsupported soft object reference in {self.path}")
+            return self.names[name]
         if kind == "IntProperty":
             return struct.unpack("<i", data)[0]
         if kind == "StructProperty" and metadata == "Guid":
@@ -167,9 +173,8 @@ RESOURCE_NAMES = {"RES_Credits": "credits", "RES_CARVED_Bismor": "bismor",
                   "RES_CARVED_Umanite": "umanite"}
 
 
-def build_catalog(inputs, previous, previous_weapon_keys=None):
-    paths = {}
-    loc_paths = {}
+def collect_paths(inputs):
+    paths, loc_paths = {}, {}
     for base in inputs:
         content = base / "FSD/Content"
         if not content.is_dir():
@@ -180,107 +185,154 @@ def build_catalog(inputs, previous, previous_weapon_keys=None):
             loc_paths[path.parent.name] = path
     if "en" not in loc_paths:
         raise ValueError("Missing FSD/Content/Localization/Game/en/Game.locres")
-    english = read_locres(loc_paths["en"])
-    old = {guid: (category, item) for category, items in previous.items() for guid, item in items.items()}
-    text_index = defaultdict(list)
-    for key, (_, text) in english.items():
-        text_index[text.casefold()].append(key)
+    return paths, loc_paths
 
-    def name_key(text):
-        known = (previous_weapon_keys or {}).get(text)
-        if known is not None:
-            key = tuple(known)
-            if key not in english or english[key][1] != text:
-                raise ValueError(f"Saved resource key no longer matches {text!r}")
-            return key
-        # Historic catalog used single quotes around weapon brand names.
-        normalized = text.replace("'", '"')
-        candidates = [key for key in text_index[text.casefold()] if english[key][1] == text]
-        if not candidates:
-            candidates = text_index[text.casefold()] or text_index[normalized.casefold()]
-        if not candidates:
-            raise ValueError(f"No official name for {text!r}")
-        # Equivalent English keys are stable; preserve an explicit prior key above.
-        return candidates[0]
 
-    @lru_cache(maxsize=None)
-    def asset(reference):
-        return Asset(paths[reference.split(".")[0]])
+class AssetLibrary:
+    """Resolve package/export references within one import operation."""
 
-    def resolve(owner, reference):
+    def __init__(self, paths):
+        self.paths = paths
+        self.loaded = {}
+
+    def load(self, reference):
+        package = reference.split(".")[0]
+        if package not in self.paths:
+            raise ValueError(f"Missing extracted asset: {package}")
+        if package not in self.loaded:
+            self.loaded[package] = Asset(self.paths[package])
+        return self.loaded[package]
+
+    def resolve(self, owner, reference):
         if isinstance(reference, int):
+            if not 1 <= reference <= len(owner.exports):
+                raise ValueError(f"Invalid export reference {reference} in {owner.path}")
             return owner, owner.exports[reference - 1]
-        target = asset(reference)
-        return target, next(e for e in target.exports if e["name"] == reference.split(".")[-1])
+        target = self.load(reference)
+        name = reference.rsplit(".", 1)[-1]
+        for export in target.exports:
+            if export["name"] == name:
+                return target, export
+        raise ValueError(f"Missing export: {reference}")
 
-    catalog = defaultdict(dict)
-    item_keys = {}
-    weapon_keys = {}
-    for key, path in sorted(paths.items()):
+    def follow(self, owner, properties, field):
+        target, export = self.resolve(owner, owner.value(properties, field))
+        return target, target.properties(export)
+
+
+def localized_name(owner, value, english):
+    key, _ = owner.text_key(value, english)
+    if key not in english:
+        raise ValueError(f"Missing English localization: {key}")
+    return key
+
+
+def resolve_weapon_key(key, english, previous_weapon_keys):
+    if key not in english:
+        raise ValueError(f"Missing English localization: {key}")
+    name = english[key][1]
+    # Retain an existing translation identity when the asset uses an equivalent name.
+    for previous_name, saved in previous_weapon_keys.items():
+        if previous_name.casefold() == name.casefold():
+            saved = tuple(saved)
+            if saved not in english or english[saved][1] != previous_name:
+                raise ValueError(f"Saved localization key no longer matches {previous_name!r}")
+            return saved
+    return key
+
+
+def read_weapon_key(owner, properties, library, english, previous_weapon_keys):
+    identifier, identifier_props = library.follow(owner, properties, "OwningItem")
+    blueprint = identifier.value(identifier_props, "Item")
+    package, class_name = blueprint.rsplit(".", 1)
+    weapon, default = library.resolve(identifier, package + ".Default__" + class_name)
+    upgrade, upgrade_props = library.follow(weapon, weapon.properties(default), "UpgradableItem")
+    data, data_props = library.follow(upgrade, upgrade_props, "ItemData")
+    key = localized_name(data, data_props["Name"], english)
+    return resolve_weapon_key(key, english, previous_weapon_keys)
+
+
+def read_crafting_cost(owner, properties):
+    costs = io.BytesIO(properties["CraftingCost"][2])
+    if integer(costs):
+        raise ValueError(f"Unexpected removed crafting costs: {owner.path}")
+    result = {}
+    for _ in range(integer(costs)):
+        resource = owner.reference(integer(costs)).rsplit(".", 1)[-1]
+        result[RESOURCE_NAMES[resource]] = integer(costs)
+    return result
+
+
+def read_schematics(paths, library, english, inputs, previous_weapon_keys):
+    catalog, item_keys, weapon_keys = defaultdict(dict), {}, {}
+    for package, path in sorted(paths.items()):
         if not path.name.startswith(("OSB_", "VAN_", "SKN_", "VP_")):
             continue
-        owner = asset(key)
-        exports = [(e, owner.properties(e)) for e in owner.exports if e["class"] == "/Script/FSD.Schematic"]
-        if not exports:
-            continue
-        bank_weapon = next((old[owner.value(p, "SaveGameID")][1].get("weapon")
-                            for _, p in exports if owner.value(p, "SaveGameID") in old
-                            and old[owner.value(p, "SaveGameID")][0] == "Weapons"), None)
-        for export, properties in exports:
+        owner = library.load(package)
+        bank_key = None
+        for export in owner.exports:
+            if export["class"] != "/Script/FSD.Schematic":
+                continue
+            properties = owner.properties(export)
             category = owner.value(properties, "Category").rsplit(".", 1)[-1]
             category = "Weapons" if category.startswith("SCAT_OC_") else CATEGORY_NAMES[category]
             guid = owner.value(properties, "SaveGameID")
             dwarf = owner.value(properties, "UsedByCharacter").rsplit(".", 1)[-1].removesuffix("ID")
-            item_owner, item_export = resolve(owner, owner.value(properties, "Item"))
-            item_properties = item_owner.properties(item_export)
+            item_owner, item_properties = library.follow(owner, properties, "Item")
             link = {"Weapons": "Overclock", "Victory Moves": "VictoryPose",
                     "Weapon Skins": "Skin"}.get(category, "Item")
-            target, target_export = resolve(item_owner, item_owner.value(item_properties, link))
-            target_properties = target.properties(target_export)
+            target, target_properties = library.follow(item_owner, item_properties, link)
             text_property = {"Weapons": "Name", "Victory Moves": "Title",
                              "Weapon Skins": "SkinName"}.get(category, "ItemName")
-            text_key, source = target.text_key(target_properties[text_property], english)
-            name = english.get(text_key, (0, source))[1]
-            if text_key not in english:
-                raise ValueError(f"Missing English localization: {text_key}")
-            item = {"dwarf": dwarf, "name": name}
+            text_key = localized_name(target, target_properties[text_property], english)
+            item = {"dwarf": dwarf, "name": english[text_key][1]}
             if category == "Weapons":
-                if not bank_weapon:
-                    raise ValueError(f"Unknown weapon bank: {path}")
-                weapon_key = name_key(bank_weapon)
-                item["weapon"] = english[weapon_key][1]
-                weapon_keys[item["weapon"]] = weapon_key
-            costs = io.BytesIO(properties["CraftingCost"][2])
-            removed = integer(costs)
-            if removed:
-                raise ValueError(f"Unexpected removed crafting costs: {path}")
-            item["cost"] = {}
-            for _ in range(integer(costs)):
-                resource = owner.reference(integer(costs)).rsplit(".", 1)[-1]
-                item["cost"][RESOURCE_NAMES[resource]] = integer(costs)
-            item["asset"] = target.path.relative_to(next(base for base in inputs if target.path.is_relative_to(base))).as_posix()
+                if bank_key is None:
+                    bank_key = read_weapon_key(item_owner, item_properties, library,
+                                               english, previous_weapon_keys)
+                item["weapon"] = english[bank_key][1]
+                weapon_keys[item["weapon"]] = list(bank_key)
+            item["cost"] = read_crafting_cost(owner, properties)
+            base = next(base for base in inputs if target.path.is_relative_to(base))
+            item["asset"] = target.path.relative_to(base).as_posix()
             catalog[category][guid] = item
-            item_keys[guid] = text_key
-    missing = set(old) - {guid for items in catalog.values() for guid in items}
-    if missing:
-        raise ValueError(f"Existing schematics missing from extracted resources: {sorted(missing)}")
+            item_keys[guid] = list(text_key)
+    return dict(catalog), item_keys, weapon_keys
+
+
+def read_seasons(paths, library, english):
     seasons = {}
-    for key, path in sorted(paths.items()):
+    for package, path in sorted(paths.items()):
         if not re.fullmatch(r"Season_\d{2}", path.stem) or path.stem == "Season_00":
             continue
-        owner = asset(key)
-        export = next(e for e in owner.exports if e["name"] == path.stem)
+        owner, export = library.resolve(None, package + "." + path.stem)
         properties = owner.properties(export)
         number = owner.value(properties, "SeasonNumber")
         if number < 1:
             continue
-        text_key, source = owner.text_key(properties["SeasonName"], english)
+        text_key = localized_name(owner, properties["SeasonName"], english)
         seasons[str(number)] = {"guid": owner.value(properties, "SaveGameID"), "name_key": list(text_key)}
-    return {"source": {"format": "DRG UE4.27 cooked assets / Game.locres",
-                       "localization_sha256": {"en": hashlib.sha256(loc_paths["en"].read_bytes()).hexdigest()}},
-            "seasons": seasons, "items": dict(catalog),
-            "item_keys": {k: list(v) for k, v in item_keys.items()},
-            "weapon_keys": {k: list(v) for k, v in weapon_keys.items()}}
+    return seasons
+
+
+def build_catalog(inputs, previous, previous_weapon_keys=None):
+    paths, loc_paths = collect_paths(inputs)
+    english = read_locres(loc_paths["en"])
+    library = AssetLibrary(paths)
+    catalog, item_keys, weapon_keys = read_schematics(
+        paths, library, english, inputs, previous_weapon_keys or {},
+    )
+    missing = {guid for items in previous.values() for guid in items} - {
+        guid for items in catalog.values() for guid in items
+    }
+    if missing:
+        raise ValueError(f"Existing schematics missing from extracted resources: {sorted(missing)}")
+    return {
+        "source": {"format": "DRG UE4.27 cooked assets / Game.locres",
+                   "localization_sha256": {"en": hashlib.sha256(loc_paths["en"].read_bytes()).hexdigest()}},
+        "seasons": read_seasons(paths, library, english), "items": catalog,
+        "item_keys": item_keys, "weapon_keys": weapon_keys,
+    }
 
 
 def main():
